@@ -13,8 +13,10 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -33,6 +35,11 @@
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
+
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
+#include "core/providers/webgpu/webgpu_context.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -3429,6 +3436,476 @@ TEST(PagedAttention, WebGpu_NonCausal_RaggedSequences) {
   c.past_seqlens = {2, 4};
   c.block_table = {0, 2};
   RunEndToEndCaseOnAvailableProviders(c);
+}
+
+namespace {
+
+// Why the FlashAttentionPagedDecodeMatrix tests are skipped, or an empty string.
+std::string PagedDecodeMatrixSkipReason() {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (ep == nullptr) {
+    return "WebGPU EP not available.";
+  }
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId());
+  const auto& adapter = gpu.AdapterInfo();
+  const auto& configs = gpu.SubgroupMatrixConfigs();
+  const auto config = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+      {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+      gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+      {{wgpu::SubgroupMatrixComponentType::F16, wgpu::SubgroupMatrixComponentType::F32, 8, 8, 8, 32, false}});
+  if (adapter.vendor != std::string_view{"apple"} || !gpu.DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
+      !gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config.has_value()) {
+    return "Requires an Apple GPU with the f16/f32 8x8x8 subgroup matrix config.";
+  }
+  return "";
+#else
+  return "Requires direct access to the WebGPU adapter.";
+#endif
+}
+
+uint32_t PagedDecodeMatrixStorageLimit() {
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  auto ep = DefaultWebGpuExecutionProvider();
+  return webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits().maxComputeWorkgroupStorageSize;
+#else
+  return 0;
+#endif
+}
+
+struct MatrixDecodeCase {
+  int num_heads = 24;
+  int kv_num_heads = 4;
+  int head_size = 256;
+  int block_size = 256;
+  int past = 0;
+  int tokens = 1;
+  int local_window_size = -1;
+  bool is_causal = true;
+  // Packed QKV with rotary and Q/K RMSNorm, as in the draft model.
+  bool packed_qkv = false;
+  // Whether FlashAttentionPagedDecodeMatrix must run. Cache slots past the call's end hold NaN when it does.
+  bool expect_matrix = true;
+  // Logical cache blocks. 0 means just enough for this call.
+  int logical_blocks = 0;
+};
+
+// Deterministic value in [-1, 1).
+float HashUnit(int a, int b, int c, int stream) {
+  uint32_t h = 0x9E3779B9u * static_cast<uint32_t>(stream + 1);
+  for (const int i : {a, b, c}) {
+    const uint32_t v = static_cast<uint32_t>(i);
+    h ^= v + 0x7F4A7C15u + (h << 6) + (h >> 2);
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+  }
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16;
+  return static_cast<float>(h >> 8) * (2.0f / 16777216.0f) - 1.0f;
+}
+
+float ToHalf(float v) { return MLFloat16(v).ToFloat(); }
+
+// Strong keys next to each row's first and last key and next to split and page boundaries, so a key taken or
+// dropped there moves the output well past the tolerance.
+std::vector<bool> MatrixDecodeProbes(const MatrixDecodeCase& c, int capacity) {
+  std::vector<bool> probe(capacity, false);
+  const auto mark = [&](int center) {
+    for (int p = center - 2; p <= center + 2; ++p) {
+      if (p >= 0 && p < capacity) {
+        probe[p] = true;
+      }
+    }
+  };
+  for (int t = 0; t < c.tokens; ++t) {
+    mark(c.past + t);
+    if (c.local_window_size > 0) {
+      mark(c.past + t + 1 - c.local_window_size);
+    }
+  }
+  const int period = std::min(256, c.block_size);
+  for (int p = period; p < capacity; p += period) {
+    probe[p - 1] = true;
+    probe[p] = true;
+  }
+  return probe;
+}
+
+// Runs one call on the WebGPU EP and checks the output against an f32 reference and the kernel choice.
+void RunMatrixDecodeCase(const MatrixDecodeCase& c, const std::vector<bool>& probe,
+                         std::vector<MLFloat16>* output = nullptr) {
+  SCOPED_TRACE(MakeString("heads=", c.num_heads, "/", c.kv_num_heads, " head_size=", c.head_size,
+                          " block=", c.block_size, " past=", c.past, " tokens=", c.tokens,
+                          " window=", c.local_window_size, " causal=", c.is_causal));
+  const int n_reps = c.num_heads / c.kv_num_heads;
+  const int hs = c.head_size;
+  const int hidden = c.num_heads * hs;
+  const int kv_hidden = c.kv_num_heads * hs;
+  const int total = c.past + c.tokens;
+  const int logical_blocks = c.logical_blocks > 0 ? c.logical_blocks : (total + c.block_size - 1) / c.block_size;
+  const int capacity = logical_blocks * c.block_size;
+  ASSERT_LE(total, capacity);
+  ASSERT_EQ(static_cast<int>(probe.size()), capacity);
+  // Logical block i lives in physical block num_blocks - 1 - i. Physical block 0 is never used.
+  const int num_blocks = logical_blocks + 1;
+  std::vector<int32_t> block_table(logical_blocks);
+  for (int i = 0; i < logical_blocks; ++i) {
+    block_table[i] = num_blocks - 1 - i;
+  }
+  const auto slot_index = [&](int pos, int kv, int d) {
+    return CacheIndex(block_table[pos / c.block_size], pos % c.block_size, kv, d, c.block_size, c.kv_num_heads,
+                      hs);
+  };
+
+  // Probe keys score about 5: scale * dot(dir + noise, beta * dir) is about beta * sqrt(head_size).
+  const float beta = 5.0f / std::sqrt(static_cast<float>(hs));
+  const auto dir = [](int kv, int d) { return HashUnit(kv, d, 0, 1) >= 0.0f ? 1.0f : -1.0f; };
+  const auto query_at = [&](int pos, int h, int d) { return dir(h / n_reps, d) + HashUnit(pos, h, d, 2); };
+  const auto key_at = [&](int pos, int kv, int d) {
+    const float noise = HashUnit(pos, kv, d, 3);
+    return probe[pos] ? beta * dir(kv, d) + 0.05f * noise : beta * noise;
+  };
+  const auto value_at = [&](int pos, int kv, int d) { return HashUnit(pos, kv, d, 4); };
+
+  // Cache before the call: positions below past are filled, every other slot is poison.
+  const size_t cache_elems = static_cast<size_t>(num_blocks) * c.block_size * kv_hidden;
+  const float poison = c.expect_matrix ? std::numeric_limits<float>::quiet_NaN() : 0.0f;
+  std::vector<float> key_cache(cache_elems, poison);
+  std::vector<float> value_cache(cache_elems, poison);
+  for (int pos = 0; pos < c.past; ++pos) {
+    for (int kv = 0; kv < c.kv_num_heads; ++kv) {
+      for (int d = 0; d < hs; ++d) {
+        key_cache[slot_index(pos, kv, d)] = ToHalf(key_at(pos, kv, d));
+        value_cache[slot_index(pos, kv, d)] = ToHalf(value_at(pos, kv, d));
+      }
+    }
+  }
+
+  // New tokens. The packed draft path normalizes and rotates Q and K on the GPU, the reference does the same.
+  std::vector<float> query(static_cast<size_t>(c.tokens) * hidden);
+  std::vector<float> key(static_cast<size_t>(c.tokens) * kv_hidden);
+  std::vector<float> value(static_cast<size_t>(c.tokens) * kv_hidden);
+  for (int s = 0; s < c.tokens; ++s) {
+    const int pos = c.past + s;
+    for (int h = 0; h < c.num_heads; ++h) {
+      for (int d = 0; d < hs; ++d) {
+        query[(s * c.num_heads + h) * hs + d] = ToHalf(query_at(pos, h, d));
+      }
+    }
+    for (int kv = 0; kv < c.kv_num_heads; ++kv) {
+      for (int d = 0; d < hs; ++d) {
+        const float raw_key = c.packed_qkv ? (probe[pos] ? dir(kv, d) : 0.0f) + HashUnit(pos, kv, d, 3)
+                                           : key_at(pos, kv, d);
+        key[(s * c.kv_num_heads + kv) * hs + d] = ToHalf(raw_key);
+        value[(s * c.kv_num_heads + kv) * hs + d] = ToHalf(value_at(pos, kv, d));
+      }
+    }
+  }
+  const int half = hs / 2;
+  std::vector<float> cos_cache(static_cast<size_t>(capacity) * half);
+  std::vector<float> sin_cache(static_cast<size_t>(capacity) * half);
+  std::vector<float> q_norm_weight(hs);
+  std::vector<float> k_norm_weight(hs);
+  if (c.packed_qkv) {
+    for (int pos = 0; pos < capacity; ++pos) {
+      for (int i = 0; i < half; ++i) {
+        const double angle = 2e-6 * pos * (i + 1);
+        cos_cache[pos * half + i] = ToHalf(static_cast<float>(std::cos(angle)));
+        sin_cache[pos * half + i] = ToHalf(static_cast<float>(std::sin(angle)));
+      }
+    }
+    for (int d = 0; d < hs; ++d) {
+      q_norm_weight[d] = ToHalf(1.0f + 0.1f * HashUnit(d, 0, 0, 5));
+      k_norm_weight[d] = ToHalf(beta * (1.0f + 0.1f * HashUnit(d, 0, 0, 6)));
+    }
+  }
+  // RMSNorm and split-half rotary of one head in place, rounded to fp16 after each step like the kernels.
+  const auto norm_rotate = [&](float* x, const std::vector<float>& weight, int pos) {
+    double sum_sq = 0.0;
+    for (int d = 0; d < hs; ++d) {
+      sum_sq += static_cast<double>(x[d]) * x[d];
+    }
+    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq / hs) + 1e-6f);
+    for (int d = 0; d < hs; ++d) {
+      x[d] = ToHalf(x[d] * inv_rms * weight[d]);
+    }
+    std::vector<float> rotated(hs);
+    for (int i = 0; i < half; ++i) {
+      const float cs = cos_cache[pos * half + i];
+      const float sn = sin_cache[pos * half + i];
+      rotated[i] = ToHalf(x[i] * cs - x[i + half] * sn);
+      rotated[i + half] = ToHalf(x[i + half] * cs + x[i] * sn);
+    }
+    std::copy(rotated.begin(), rotated.end(), x);
+  };
+  std::vector<float> query_ref = query;
+  std::vector<float> key_cache_ref = key_cache;
+  std::vector<float> value_cache_ref = value_cache;
+  for (int s = 0; s < c.tokens; ++s) {
+    const int pos = c.past + s;
+    std::vector<float> k(key.begin() + s * kv_hidden, key.begin() + (s + 1) * kv_hidden);
+    if (c.packed_qkv) {
+      for (int h = 0; h < c.num_heads; ++h) {
+        norm_rotate(&query_ref[(s * c.num_heads + h) * hs], q_norm_weight, pos);
+      }
+      for (int kv = 0; kv < c.kv_num_heads; ++kv) {
+        norm_rotate(&k[kv * hs], k_norm_weight, pos);
+      }
+    }
+    for (int kv = 0; kv < c.kv_num_heads; ++kv) {
+      for (int d = 0; d < hs; ++d) {
+        key_cache_ref[slot_index(pos, kv, d)] = k[kv * hs + d];
+        value_cache_ref[slot_index(pos, kv, d)] = value[(s * c.kv_num_heads + kv) * hs + d];
+      }
+    }
+  }
+
+  const double scale = 1.0 / std::sqrt(static_cast<double>(hs));
+  std::vector<float> expected(static_cast<size_t>(c.tokens) * hidden);
+  for (int t = 0; t < c.tokens; ++t) {
+    const int last = c.is_causal ? c.past + t : total - 1;
+    const int first = c.local_window_size > 0 ? std::max(0, c.past + t + 1 - c.local_window_size) : 0;
+    for (int h = 0; h < c.num_heads; ++h) {
+      const int kv = h / n_reps;
+      const float* q = &query_ref[(t * c.num_heads + h) * hs];
+      std::vector<double> p(last + 1 - first);
+      double max_score = -std::numeric_limits<double>::infinity();
+      for (int pos = first; pos <= last; ++pos) {
+        double dot = 0.0;
+        for (int d = 0; d < hs; ++d) {
+          dot += static_cast<double>(q[d]) * key_cache_ref[slot_index(pos, kv, d)];
+        }
+        p[pos - first] = dot * scale;
+        max_score = std::max(max_score, p[pos - first]);
+      }
+      double sum = 0.0;
+      for (auto& v : p) {
+        v = std::exp(v - max_score);
+        sum += v;
+      }
+      for (int d = 0; d < hs; ++d) {
+        double acc = 0.0;
+        for (int pos = first; pos <= last; ++pos) {
+          acc += p[pos - first] * value_cache_ref[slot_index(pos, kv, d)];
+        }
+        expected[(t * c.num_heads + h) * hs + d] = static_cast<float>(acc / sum);
+      }
+    }
+  }
+
+  OpTester test("PagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", c.num_heads);
+  test.AddAttribute<int64_t>("kv_num_heads", c.kv_num_heads);
+  test.AddAttribute<int64_t>("is_causal", c.is_causal ? 1 : 0);
+  if (c.local_window_size > 0) {
+    test.AddAttribute<int64_t>("local_window_size", c.local_window_size);
+  }
+  if (c.packed_qkv) {
+    test.AddAttribute<int64_t>("do_rotary", 1);
+    std::vector<float> packed;
+    packed.reserve(static_cast<size_t>(c.tokens) * (hidden + 2 * kv_hidden));
+    for (int s = 0; s < c.tokens; ++s) {
+      packed.insert(packed.end(), query.begin() + s * hidden, query.begin() + (s + 1) * hidden);
+      packed.insert(packed.end(), key.begin() + s * kv_hidden, key.begin() + (s + 1) * kv_hidden);
+      packed.insert(packed.end(), value.begin() + s * kv_hidden, value.begin() + (s + 1) * kv_hidden);
+    }
+    test.AddInput<MLFloat16>("query", {c.tokens, hidden + 2 * kv_hidden}, FloatsToMLFloat16s(packed));
+    test.AddOptionalInputEdge<MLFloat16>();  // key
+    test.AddOptionalInputEdge<MLFloat16>();  // value
+  } else {
+    test.AddInput<MLFloat16>("query", {c.tokens, hidden}, FloatsToMLFloat16s(query));
+    test.AddInput<MLFloat16>("key", {c.tokens, kv_hidden}, FloatsToMLFloat16s(key));
+    test.AddInput<MLFloat16>("value", {c.tokens, kv_hidden}, FloatsToMLFloat16s(value));
+  }
+  const std::vector<int64_t> cache_shape = {num_blocks, c.block_size, c.kv_num_heads, hs};
+  test.AddInput<MLFloat16>("key_cache", cache_shape, FloatsToMLFloat16s(key_cache));
+  test.AddInput<MLFloat16>("value_cache", cache_shape, FloatsToMLFloat16s(value_cache));
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, c.tokens});
+  test.AddInput<int32_t>("past_seqlens", {1}, {c.past});
+  test.AddInput<int32_t>("block_table", {1, logical_blocks}, block_table);
+  if (c.packed_qkv) {
+    test.AddInput<MLFloat16>("cos_cache", {capacity, half}, FloatsToMLFloat16s(cos_cache));
+    test.AddInput<MLFloat16>("sin_cache", {capacity, half}, FloatsToMLFloat16s(sin_cache));
+    test.AddOptionalInputEdge<int32_t>();    // slot_mapping
+    test.AddOptionalInputEdge<MLFloat16>();  // head_sink
+    test.AddInput<MLFloat16>("q_norm_weight", {hs}, FloatsToMLFloat16s(q_norm_weight));
+    test.AddInput<MLFloat16>("k_norm_weight", {hs}, FloatsToMLFloat16s(k_norm_weight));
+  }
+  // The cache outputs are omitted, so the caches are updated in place.
+  test.AddOutput<MLFloat16>("output", {c.tokens, hidden}, FloatsToMLFloat16s(expected));
+  // One summary check per call, so a broken kernel fails fast.
+  const float tolerance = c.expect_matrix ? 3e-3f : 1e-2f;
+  std::vector<MLFloat16> actual;
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider*/) {
+    ASSERT_FALSE(fetches.empty());
+    const auto values = fetches[0].Get<Tensor>().DataAsSpan<MLFloat16>();
+    ASSERT_EQ(values.size(), expected.size());
+    actual.assign(values.begin(), values.end());
+    float max_error = 0.0f;
+    size_t worst = 0;
+    size_t bad = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const float error = std::abs(values[i].ToFloat() - expected[i]);
+      if (!(error <= tolerance)) {
+        ++bad;
+      }
+      if (!(error <= max_error)) {
+        max_error = error;
+        worst = i;
+      }
+    }
+    EXPECT_EQ(bad, 0u) << "max error " << max_error << " (tolerance " << tolerance << ") at token "
+                       << worst / hidden << ", head " << worst % hidden / hs << ", dim " << worst % hs;
+  });
+
+  SessionOptions session_options;
+  session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  testing::internal::CaptureStderr();
+  test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  const std::string logs = testing::internal::GetCapturedStderr();
+  const bool ran_matrix = logs.find("Starting program \"FlashAttentionPagedDecodeMatrix[") != std::string::npos;
+  EXPECT_EQ(ran_matrix, c.expect_matrix);
+  if (output != nullptr) {
+    *output = std::move(actual);
+  }
+}
+
+void RunMatrixDecodeCase(const MatrixDecodeCase& c) {
+  const int total = c.past + c.tokens;
+  const int capacity = (c.logical_blocks > 0 ? c.logical_blocks : (total + c.block_size - 1) / c.block_size) *
+                       c.block_size;
+  RunMatrixDecodeCase(c, MatrixDecodeProbes(c, capacity));
+}
+
+}  // namespace
+
+// 24 query heads, 4 KV heads, head size 256. Up to 5 tokens take the kernel, 8 and 13 fall back.
+TEST(PagedAttention, WebGpu_DecodeMatrix_TargetShape) {
+  const std::string skip = PagedDecodeMatrixSkipReason();
+  if (!skip.empty()) {
+    GTEST_SKIP() << skip;
+  }
+  struct Call {
+    int tokens, past, block_size;
+    bool causal, matrix;
+  };
+  const Call calls[] = {
+      {1, 20, 256, true, true},     // short past, inside one split
+      {1, 255, 256, true, true},    // the last key fills the first split and page
+      {1, 256, 256, true, true},    // the last key starts a new split and page
+      {2, 63, 256, true, true},     // rows on both sides of a key tile
+      {5, 254, 256, true, true},    // rows on both sides of a split and page
+      {5, 1000, 256, true, true},   // several splits
+      {5, 254, 256, false, true},   // non-causal
+      {5, 125, 64, true, true},     // page boundary inside a split
+      {3, 1022, 64, true, true},    // split and page boundary
+      {8, 300, 256, true, false},   // too many rows for the kernel
+      {13, 300, 256, true, false},  // too many rows for the kernel
+  };
+  for (const auto& call : calls) {
+    MatrixDecodeCase c;
+    c.tokens = call.tokens;
+    c.past = call.past;
+    c.block_size = call.block_size;
+    c.is_causal = call.causal;
+    c.expect_matrix = call.matrix;
+    RunMatrixDecodeCase(c);
+  }
+}
+
+// 32 query heads, 8 KV heads, head size 128, local window 2048, non-causal, packed QKV with rotary and QK norm.
+TEST(PagedAttention, WebGpu_DecodeMatrix_DraftShape) {
+  const std::string skip = PagedDecodeMatrixSkipReason();
+  if (!skip.empty()) {
+    GTEST_SKIP() << skip;
+  }
+  // 16 tokens fit only with 34.5 KB of workgroup storage. Otherwise PagedAttention gathers K/V.
+  const bool fits_16 = PagedDecodeMatrixStorageLimit() >= (16 * 8 + 1) * (64 + 3) * sizeof(float);
+  struct Call {
+    int tokens, past, window;
+    bool causal, matrix;
+  };
+  const Call calls[] = {
+      {13, 300, 2048, false, true},   // window longer than the past
+      {13, 2100, 2048, false, true},  // window edges 53 to 65 cross a key tile
+      {8, 2043, 2048, false, true},   // window start clamps at 0 for the first rows
+      {2, 2303, 2048, false, true},   // window starts at a split and page boundary
+      {1, 4000, 2048, false, true},   // window edge inside a split
+      {5, 3000, 2048, false, true},
+      {15, 2500, 2048, false, true},  // most tokens that fit 32 KB of workgroup storage
+      {9, 2100, 2048, true, true},    // causal
+      {13, 1054, 100, false, true},   // short window, edges 955 to 967 cross a key tile
+      {16, 2500, 2048, false, fits_16},
+  };
+  for (const auto& call : calls) {
+    MatrixDecodeCase c;
+    c.num_heads = 32;
+    c.kv_num_heads = 8;
+    c.head_size = 128;
+    c.tokens = call.tokens;
+    c.past = call.past;
+    c.local_window_size = call.window;
+    c.is_causal = call.causal;
+    c.packed_qkv = true;
+    c.expect_matrix = call.matrix;
+    RunMatrixDecodeCase(c);
+  }
+  // Without a window the kernel takes up to 8 tokens.
+  for (const auto& [tokens, matrix] : {std::pair{8, true}, std::pair{13, false}}) {
+    MatrixDecodeCase c;
+    c.num_heads = 32;
+    c.kv_num_heads = 8;
+    c.head_size = 128;
+    c.tokens = tokens;
+    c.past = 1020;
+    c.expect_matrix = matrix;
+    RunMatrixDecodeCase(c);
+  }
+}
+
+// Row t of a multi-token call must equal, bit for bit, a 1-token call at past + t (speculative verify against
+// plain decode).
+TEST(PagedAttention, WebGpu_DecodeMatrix_RowIdentity) {
+  const std::string skip = PagedDecodeMatrixSkipReason();
+  if (!skip.empty()) {
+    GTEST_SKIP() << skip;
+  }
+  struct Call {
+    int num_heads, kv_num_heads, head_size, tokens, past;
+  };
+  const Call calls[] = {
+      {24, 4, 256, 5, 253},  // rows on both sides of a split and page
+      {24, 4, 256, 2, 63},   // rows on both sides of a key tile
+      {32, 8, 128, 8, 1020},
+  };
+  for (const auto& call : calls) {
+    MatrixDecodeCase multi;
+    multi.num_heads = call.num_heads;
+    multi.kv_num_heads = call.kv_num_heads;
+    multi.head_size = call.head_size;
+    multi.tokens = call.tokens;
+    multi.past = call.past;
+    multi.logical_blocks = (call.past + call.tokens + multi.block_size - 1) / multi.block_size;
+    const auto probe = MatrixDecodeProbes(multi, multi.logical_blocks * multi.block_size);
+    std::vector<MLFloat16> multi_output;
+    RunMatrixDecodeCase(multi, probe, &multi_output);
+    const size_t row = static_cast<size_t>(call.num_heads) * call.head_size;
+    ASSERT_EQ(multi_output.size(), row * call.tokens);
+    for (int t = 0; t < call.tokens; ++t) {
+      MatrixDecodeCase single = multi;
+      single.tokens = 1;
+      single.past = call.past + t;
+      std::vector<MLFloat16> single_output;
+      RunMatrixDecodeCase(single, probe, &single_output);
+      ASSERT_EQ(single_output.size(), row);
+      size_t differ = 0;
+      for (size_t i = 0; i < row; ++i) {
+        differ += multi_output[t * row + i].val != single_output[i].val;
+      }
+      EXPECT_EQ(differ, 0u) << "past=" << call.past << " tokens=" << call.tokens << " row=" << t;
+    }
+  }
 }
 
 }  // namespace test
